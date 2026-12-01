@@ -59,6 +59,12 @@
  * - ctl_stats->*
  */
 static malloc_mutex_t ctl_mtx;
+/*
+ * TOREVIEW(claude): Held by arena.<i>.{decay,purge} while they use the arenas
+ * they looked up, and by arena.<i>.{reset,destroy}, so that an arena is never
+ * reset or destroyed under a concurrent decay or purge.
+ */
+static malloc_mutex_t ctl_arenas_lifetime_mtx;
 static bool           ctl_initialized;
 static ctl_stats_t   *ctl_stats;
 static ctl_arenas_t  *ctl_arenas;
@@ -2200,6 +2206,10 @@ ctl_boot(void) {
 	        malloc_mutex_rank_exclusive)) {
 		return true;
 	}
+	if (malloc_mutex_init(&ctl_arenas_lifetime_mtx, "ctl_arenas_lifetime",
+	        WITNESS_RANK_CTL_ARENAS_LIFETIME, malloc_mutex_rank_exclusive)) {
+		return true;
+	}
 
 	ctl_initialized = false;
 
@@ -2209,16 +2219,19 @@ ctl_boot(void) {
 void
 ctl_prefork(tsdn_t *tsdn) {
 	malloc_mutex_prefork(tsdn, &ctl_mtx);
+	malloc_mutex_prefork(tsdn, &ctl_arenas_lifetime_mtx);
 }
 
 void
 ctl_postfork_parent(tsdn_t *tsdn) {
 	malloc_mutex_postfork_parent(tsdn, &ctl_mtx);
+	malloc_mutex_postfork_parent(tsdn, &ctl_arenas_lifetime_mtx);
 }
 
 void
 ctl_postfork_child(tsdn_t *tsdn) {
 	malloc_mutex_postfork_child(tsdn, &ctl_mtx);
+	malloc_mutex_postfork_child(tsdn, &ctl_arenas_lifetime_mtx);
 }
 
 void
@@ -3080,6 +3093,11 @@ arena_i_decay(tsdn_t *tsdn, unsigned arena_ind, bool all) {
 		assert(arena_ind < narenas);
 		tarenas[0] = arena_get(tsdn, arena_ind, false);
 	}
+	/*
+	 * TOREVIEW(claude): Taken before dropping ctl_mtx, so that no arena in
+	 * tarenas can be destroyed between the lookup and its use below.
+	 */
+	malloc_mutex_lock(tsdn, &ctl_arenas_lifetime_mtx);
 	malloc_mutex_unlock(tsdn, &ctl_mtx);
 
 	for (unsigned i = 0; i < count; i++) {
@@ -3097,6 +3115,7 @@ arena_i_decay(tsdn_t *tsdn, unsigned arena_ind, bool all) {
 	 * An arena's purge leaves alone the HPA shard sets, which other arenas
 	 * share; purging all arenas flushes them as it does arenas' own shards.
 	 */
+	malloc_mutex_unlock(tsdn, &ctl_arenas_lifetime_mtx);
 	if (decay_all && all) {
 		hpa_shard_sets_flush(tsdn, &hpa_shard_sets_global);
 	}
@@ -3156,15 +3175,15 @@ arena_i_reset_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
 	unsigned arena_ind;
 	arena_t *arena;
 
+	malloc_mutex_lock(tsd_tsdn(tsd), &ctl_arenas_lifetime_mtx);
 	ret = arena_i_reset_destroy_helper(
 	    tsd, mib, miblen, oldp, oldlenp, newp, newlen, &arena_ind, &arena);
-	if (ret != 0) {
-		return ret;
+	if (ret == 0) {
+		background_thread_arena_reset_begin(tsd, arena_ind);
+		arena_reset(tsd, arena);
+		background_thread_arena_reset_finish(tsd, arena_ind);
 	}
-
-	background_thread_arena_reset_begin(tsd, arena_ind);
-	arena_reset(tsd, arena);
-	background_thread_arena_reset_finish(tsd, arena_ind);
+	malloc_mutex_unlock(tsd_tsdn(tsd), &ctl_arenas_lifetime_mtx);
 
 	return ret;
 }
@@ -3178,6 +3197,7 @@ arena_i_destroy_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
 	ctl_arena_t *ctl_darena, *ctl_arena;
 
 	malloc_mutex_lock(tsd_tsdn(tsd), &ctl_mtx);
+	malloc_mutex_lock(tsd_tsdn(tsd), &ctl_arenas_lifetime_mtx);
 
 	ret = arena_i_reset_destroy_helper(
 	    tsd, mib, miblen, oldp, oldlenp, newp, newlen, &arena_ind, &arena);
@@ -3209,6 +3229,7 @@ arena_i_destroy_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
 
 	assert(ret == 0);
 label_return:
+	malloc_mutex_unlock(tsd_tsdn(tsd), &ctl_arenas_lifetime_mtx);
 	malloc_mutex_unlock(tsd_tsdn(tsd), &ctl_mtx);
 
 	return ret;
