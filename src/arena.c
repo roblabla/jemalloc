@@ -1574,8 +1574,6 @@ arena_new(tsdn_t *tsdn, unsigned ind, const arena_config_t *config) {
 	}
 
 	arena->base = base;
-	/* Set arena before creating background threads. */
-	arena_set(ind, arena);
 	arena->ind = ind;
 
 	/* Init the name. */
@@ -1602,6 +1600,15 @@ arena_new(tsdn_t *tsdn, unsigned ind, const arena_config_t *config) {
 			goto label_error;
 		}
 	}
+
+	/*
+	 * TOREVIEW(claude): Publish the arena only once it is fully initialized,
+	 * but before creating background threads.  Threads looking it up
+	 * without arenas_lock (e.g. arena.<i>.purge) read fields such as
+	 * pa_shard.ever_used_hpa non-atomically, and a failed initialization
+	 * must not leave a pointer to freed memory in arenas[].
+	 */
+	arena_set(ind, arena);
 
 	/* We don't support reentrancy for arena 0 bootstrapping. */
 	if (ind != 0) {
